@@ -304,13 +304,147 @@ def type_hint(f: dict, rules: dict = HINT_RULES):
 
 
 # ------------------------------------------------------------- clustering
-def cluster_cells(table: pd.DataFrame, features, n_clusters: int = 4, method: str = "ward",
-                  balance_prefix: str | None = None, max_missing: float = 1 / 3):
-    """Hierarchical clustering on z-scored features. Returns dict with labels, linkage, PCA.
+# Features that measure the same property form one group; each group gets the same total weight, so a
+# property described by many (correlated) columns - e.g. branching: primaries, branch points, branches,
+# order - does not outvote one described by a single column (soma depth).
+GROUP_ORDER = ["position", "lamination", "size", "shape", "branching", "calibre", "axon", "AIS",
+               "ephys", "in vivo", "other"]
 
-    balance_prefix: features starting with it (e.g. "ephys_") form one block and the rest another;
-    each block is scaled by 1/sqrt(n features) so both blocks weigh the same however many
-    columns each has."""
+
+def feature_group(name: str) -> str:
+    n = name.lower()
+    if n.startswith("ephys_"):
+        return "ephys"
+    if n.startswith("invivo_"):
+        return "in vivo"
+    if n.startswith(("ais_", "acd_")):
+        return "AIS"
+    if n.startswith("axon_") or n == "has_axon":
+        return "axon"
+    if "_frac_" in n or "fraction_in_sensory" in n or "in_sensory" in n or "below_cr" in n:
+        return "lamination"
+    if "diameter" in n or "taper" in n:
+        return "calibre"
+    if any(k in n for k in ("n_primary", "n_branch", "n_tips", "branch_order", "branch_length", "terminal_branch",
+                            "bifurcation", "peak_intersections")):
+        return "branching"
+    if any(k in n for k in ("aspect", "elongation", "dorsal_fraction", "tortuosity", "centroid_lateral")):
+        return "shape"
+    if any(k in n for k in ("soma_normalized_depth", "soma_depth", "_normalized", "_depth_", "centroid_dorsal",
+                            "cr_border")):
+        return "position"
+    if any(k in n for k in ("width", "height", "reach", "length", "hull", "peak_radius", "area", "volume")):
+        return "size"
+    return "other"
+
+
+def _is_size_like(name: str) -> bool:
+    """Lengths, areas, volumes and counts: right-skewed and multiplicative, compared on a log scale."""
+    n = name.lower()
+    if feature_group(name) not in ("size", "branching", "calibre", "axon"):
+        return False
+    return n.endswith(("_um", "_um2", "_um3")) or "_n_" in n or "order" in n or "intersections" in n
+
+
+def _sil_from_D(D, labels):
+    labels = np.asarray(labels)
+    labs = np.unique(labels)
+    if len(labs) < 2:
+        return np.nan
+    n = len(labels)
+    M = (labels[:, None] == labs[None, :]).astype(float)
+    cnt = M.sum(0)
+    S = D @ M
+    own = M.argmax(1)
+    r = np.arange(n)
+    n_own = cnt[own]
+    a = S[r, own] / np.maximum(n_own - 1, 1)
+    Sb = S / cnt
+    Sb[r, own] = np.inf
+    bb = Sb.min(1)
+    sil = (bb - a) / np.maximum(np.maximum(a, bb), 1e-12)
+    sil[n_own == 1] = 0.0                         # a cluster of one cell counts as 0
+    return float(sil.mean())
+
+
+def _sil_curve(Z, method, ks):
+    from scipy.cluster.hierarchy import fcluster, linkage
+    from scipy.spatial.distance import pdist, squareform
+    link = linkage(Z, method=method)
+    D = squareform(pdist(Z))
+    return np.array([_sil_from_D(D, fcluster(link, k, criterion="maxclust")) for k in ks]), link
+
+
+def _compactness(Z, method, ks, link=None):
+    """-log(W_k / W_1) for each k: W_k = sum of squared distances of the cells to their cluster centre.
+    Larger = tighter clusters. For Ward linkage W_k follows directly from the merge heights."""
+    from scipy.cluster.hierarchy import fcluster, linkage
+    if link is None:
+        link = linkage(Z, method=method)
+    n = len(Z)
+    T = float(((Z - Z.mean(0)) ** 2).sum()) + 1e-12
+    if method == "ward":
+        inc = np.r_[0.0, np.cumsum(link[:, 2] ** 2) / 2.0]        # W after 0, 1, ... merges
+        Wk = np.array([inc[n - k] for k in ks])
+    else:
+        Wk = []
+        for k in ks:
+            lab = fcluster(link, k, criterion="maxclust")
+            Wk.append(sum(((Z[lab == c] - Z[lab == c].mean(0)) ** 2).sum() for c in set(lab)))
+        Wk = np.array(Wk)
+    return -np.log(Wk / T + 1e-12)
+
+
+def structure_test(Z, method="ward", ks=None, n_null=500, seed=0):
+    """Is there more cluster structure than in data without clusters? (gap statistic, Tibshirani et al.
+    2001, with a covariance-matched Gaussian reference as in SigClust.)
+
+    Reference: data sets of the same size drawn from one Gaussian cloud with the same covariance as the
+    cells (same feature correlations, no groups), each clustered the same way. For every number of
+    clusters k the compactness of the observed clusters is expressed in standard deviations above the
+    reference (``z``, the standardised gap); the best k has the largest z, and ``p`` is how often a
+    structureless data set reaches a z as large at *any* k (so trying several k is paid for)."""
+    Z = np.asarray(Z, float)
+    n = len(Z)
+    # at most n/2 clusters: on average two cells per cluster, otherwise "clusters" are single cells
+    ks = list(ks) if ks is not None else list(range(2, min(8, max(2, n // 2)) + 1))
+    if n < 4 or not ks:
+        return None
+    sil, link = _sil_curve(Z, method, ks)
+    obs = _compactness(Z, method, ks, link)
+    Zc = Z - Z.mean(0)
+    _, S, Vt = np.linalg.svd(Zc, full_matrices=False)
+    scale = S / np.sqrt(max(n - 1, 1))
+    rng = np.random.default_rng(seed)
+    null = np.empty((n_null, len(ks)))
+    for b_ in range(n_null):
+        null[b_] = _compactness((rng.standard_normal((n, len(S))) * scale) @ Vt, method, ks)
+    mu, sd = null.mean(0), null.std(0) + 1e-9
+    z_obs, z_null = (obs - mu) / sd, (null - mu) / sd
+    zmax = float(z_obs.max())
+    p = (1 + int((z_null.max(1) >= zmax).sum())) / (n_null + 1)
+    # parsimony (as in the gap statistic's one-standard-error rule): the fewest clusters that do about as
+    # well as the best - past the true number the curve only creeps up
+    best = int(np.flatnonzero(z_obs >= zmax - 1.0)[0])
+    return dict(ks=ks, sil=dict(zip(ks, sil.tolist())), compactness=dict(zip(ks, obs.tolist())),
+                null_mean=dict(zip(ks, mu.tolist())), null_sd=dict(zip(ks, sd.tolist())),
+                null_lo=dict(zip(ks, np.percentile(null, 2.5, axis=0).tolist())),
+                null_hi=dict(zip(ks, np.percentile(null, 97.5, axis=0).tolist())),
+                z=dict(zip(ks, z_obs.tolist())), z_crit=float(np.percentile(z_null.max(1), 95)),
+                best_k=ks[best], p=float(p), n_null=int(n_null))
+
+
+def cluster_cells(table: pd.DataFrame, features, n_clusters: int = 4, method: str = "ward",
+                  balance_prefix: str | None = None, max_missing: float = 1 / 3,
+                  weighting: str = "groups", log_sizes: bool = True, n_null: int = 500, seed: int = 0):
+    """Hierarchical clustering of cells on standardised features.
+
+    * lengths / counts are compared on a log scale (``log_sizes``), then every feature is z-scored;
+    * ``weighting="groups"``: features describing the same property (``feature_group``) share one unit of
+      weight, so redundant columns do not dominate; ``"equal"``: every feature counts the same;
+    * ``balance_prefix``: modalities (morphology / "ephys_" / "invivo_") weigh the same in total;
+    * the number of clusters ("auto") and the evidence for any clusters at all come from
+      ``structure_test`` (comparison with structureless reference data)."""
     from scipy.cluster.hierarchy import fcluster, linkage
 
     feats = [c for c in features if c in table.columns]
@@ -327,36 +461,39 @@ def cluster_cells(table: pd.DataFrame, features, n_clusters: int = 4, method: st
                          f"(left out: {', '.join(too_sparse + constant)}).")
     feats = list(X.columns)
     missing = X.isna().to_numpy()                 # remembered, so the heatmap can show them as missing
+    logged = []
+    if log_sizes:
+        for c in feats:
+            if _is_size_like(c) and (X[c].dropna() >= 0).all():
+                X[c] = np.log1p(X[c]); logged.append(c)
     X = X.fillna(X.median())
     sd = X.std(ddof=0).replace(0, 1)
     Z = ((X - X.mean()) / sd).to_numpy()
     if len(Z) < 3:
         raise ValueError("Need at least 3 analysed cells to cluster.")
-    Zw = Z.copy()
-    if balance_prefix:
-        # one block per prefix (e.g. "ephys_", "invivo_") and one for everything else (morphology)
-        prefixes = [balance_prefix] if isinstance(balance_prefix, str) else list(balance_prefix)
-        block = np.array([next((k + 1 for k, pf in enumerate(prefixes) if f.startswith(pf)), 0) for f in feats])
-        if len(set(block)) > 1:
-            for b_ in set(block):
-                sel = block == b_
-                Zw[:, sel] /= np.sqrt(sel.sum())
-    Z_show, Z = Z, Zw
+    groups = [feature_group(f) for f in feats]
+    prefixes = ([balance_prefix] if isinstance(balance_prefix, str) else list(balance_prefix)) if balance_prefix else []
+    block = np.array([next((k + 1 for k, pf in enumerate(prefixes) if f.startswith(pf)), 0) for f in feats])
+    w = np.ones(len(feats))
+    garr = np.array(groups)
+    if weighting == "groups":
+        for g_ in set(groups):
+            sel = garr == g_
+            w[sel] /= np.sqrt(sel.sum())          # each group: total squared weight 1
+    if prefixes and len(set(block)) > 1:
+        for b_ in set(block):                     # each modality: the same total squared weight
+            sel = block == b_
+            w[sel] /= np.sqrt((w[sel] ** 2).sum())
+    Z_show, Z = Z, Z * w
     link = linkage(Z, method=method)
-    sil = {}
-    if n_clusters in (None, 0, "auto"):
-        # number of clusters chosen from the data: the cut with the best average silhouette
-        for kk in range(2, min(8, len(Z) - 1) + 1):
-            lab = fcluster(link, kk, criterion="maxclust")
-            if len(set(lab)) > 1:
-                sil[kk] = silhouette(Z, lab)
-        k = max(sil, key=sil.get) if sil else min(2, len(Z))
+    auto = n_clusters in (None, 0, "auto")
+    test = structure_test(Z, method, n_null=n_null, seed=seed)
+    sil = dict(test["sil"]) if test else {}
+    sil = {k: v for k, v in sil.items() if np.isfinite(v)}
+    if auto:
+        k = test["best_k"] if test else min(2, len(Z))
     else:
         k = max(1, min(int(n_clusters), len(Z)))
-        for kk in range(2, min(8, len(Z) - 1) + 1):
-            lab = fcluster(link, kk, criterion="maxclust")
-            if len(set(lab)) > 1:
-                sil[kk] = silhouette(Z, lab)
     labels = fcluster(link, k, criterion="maxclust")
     U, S, Vt = np.linalg.svd(Z - Z.mean(0), full_matrices=False)
     pcs = U[:, :2] * S[:2]
@@ -366,10 +503,78 @@ def cluster_cells(table: pd.DataFrame, features, n_clusters: int = 4, method: st
         pcs = np.column_stack([pcs, np.zeros(len(pcs))])
         expl = np.r_[expl, 0.0]
         load = np.vstack([load, np.zeros(load.shape[1])])
-    return dict(features=feats, Z=Z_show, linkage=link, labels=labels, pcs=pcs,
-                explained=expl[:2], loadings=load, k=int(len(set(labels))), silhouettes=sil,
-                auto_k=n_clusters in (None, 0, "auto"), missing=missing, Zw=Z, method=method,
-                dropped_sparse=too_sparse, dropped_constant=constant)
+    # how many independent directions the features really span (participation ratio of the PCA spectrum)
+    eff_dim = float((S ** 2).sum() ** 2 / max((S ** 4).sum(), 1e-12))
+    res = dict(features=feats, Z=Z_show, linkage=link, labels=labels, pcs=pcs,
+               explained=expl[:2], loadings=load, k=int(len(set(labels))), silhouettes=sil,
+               auto_k=auto, missing=missing, Zw=Z, method=method,
+               dropped_sparse=too_sparse, dropped_constant=constant, groups=groups, weights=w,
+               weighting=weighting, logged=logged, structure=test, effective_dims=eff_dim,
+               prefixes=prefixes)
+    res["profile"] = cluster_profile(res)
+    res["group_influence"] = group_influence(res)
+    return res
+
+
+def cluster_profile(res):
+    """Which features separate the clusters: for each feature the share of its variance that lies between
+    clusters (eta squared, 0-1) and each cluster's mean z-score. Descriptive only - the clusters were
+    formed from these features, so a significance test on them would be circular."""
+    Z, labels = np.asarray(res["Z"], float), np.asarray(res["labels"])
+    labs = sorted(set(labels))
+    means = np.array([Z[labels == l].mean(0) for l in labs])
+    tot = ((Z - Z.mean(0)) ** 2).sum(0)
+    between = sum((labels == l).sum() * (Z[labels == l].mean(0) - Z.mean(0)) ** 2 for l in labs)
+    eta = np.divide(between, tot, out=np.zeros_like(tot), where=tot > 0)
+    return pd.DataFrame(dict(feature=res["features"], group=res["groups"], eta2=eta,
+                             **{f"cluster_{l}_mean_z": means[i] for i, l in enumerate(labs)}))
+
+
+def group_influence(res):
+    """Leave one feature group out and cluster again: adjusted Rand agreement with the full clustering.
+    Low agreement = the grouping depends on that one property."""
+    from scipy.cluster.hierarchy import fcluster, linkage
+    Z, labels, groups = np.asarray(res["Zw"]), np.asarray(res["labels"]), np.array(res["groups"])
+    k = int(res["k"])
+    out = {}
+    if k < 2 or len(set(groups)) < 2:
+        return out
+    for g_ in [g for g in GROUP_ORDER if g in set(groups)]:
+        keep = groups != g_
+        lab = fcluster(linkage(Z[:, keep], method=res.get("method", "ward")), k, criterion="maxclust")
+        out[g_] = adjusted_rand(labels, lab)
+    return out
+
+
+def association(labels, other, n_perm=2000, seed=0):
+    """Adjusted Rand index between two groupings with a permutation p-value (how often shuffled labels
+    agree as well)."""
+    a, b = np.asarray(labels), np.asarray(other)
+    ari = adjusted_rand(a, b)
+    rng = np.random.default_rng(seed)
+    hits = sum(adjusted_rand(a, rng.permutation(b)) >= ari - 1e-12 for _ in range(n_perm))
+    return dict(ari=float(ari), p=(1 + hits) / (n_perm + 1), n=int(len(a)))
+
+
+def label_predictability(Zw, lab):
+    """Can the features tell the given labels apart? Leave-one-out nearest-centroid classification of the
+    labelled cells (classes with >= 2 cells): accuracy, and the accuracy of always guessing the largest
+    class. None when there is too little to test."""
+    lab = pd.Series(list(lab))
+    ok = lab.notna() & (lab.astype(str) != "")
+    counts = lab[ok].value_counts()
+    ok &= lab.isin(counts[counts >= 2].index)
+    if ok.sum() < 4 or lab[ok].nunique() < 2:
+        return None
+    Z, y = np.asarray(Zw)[ok.to_numpy()], lab[ok].astype(str).to_numpy()
+    hit = 0
+    for i in range(len(y)):
+        m = np.ones(len(y), bool); m[i] = False
+        cls = sorted(set(y[m]))
+        cen = np.array([Z[m & (y == c)].mean(0) for c in cls])
+        hit += cls[int(np.argmin(((cen - Z[i]) ** 2).sum(1)))] == y[i]
+    return dict(accuracy=hit / len(y), chance=float(pd.Series(y).value_counts().max() / len(y)), n=int(len(y)),
+                classes=int(len(set(y))))
 
 
 def short_names(names, max_len=30):
@@ -386,19 +591,25 @@ def short_names(names, max_len=30):
     return [n if len(n) <= max_len else n[:max_len // 2 - 1] + "…" + n[-(max_len // 2):] for n in names]
 
 
-def cluster_stability(res):
-    """Leave-one-out stability: the clustering is repeated with each cell left out in turn. Returns the
-    co-clustering matrix (how often two cells end up together), per-cell and overall agreement with the
-    full clustering (1 = every pair keeps its relation), or None with fewer than 5 cells."""
+def cluster_stability(res, n_rep=200, frac=0.8, seed=0):
+    """Stability under resampling: the clustering is repeated on random subsets of the cells (80%, at
+    least 4, at most all but one) and each pair of cells is scored by how often it ends up together.
+    Returns the co-clustering matrix, per-cell and overall agreement with the full clustering (1 = every
+    pair keeps its relation), or None with fewer than 5 cells."""
     from scipy.cluster.hierarchy import fcluster, linkage
     Z, labels = res.get("Zw"), np.asarray(res["labels"])
     n = len(labels)
     k = int(res.get("k", len(set(labels))))
     if Z is None or n < 5 or k < 2:
         return None
+    m = int(min(n - 1, max(4, round(frac * n))))
+    rng = np.random.default_rng(seed)
+    if m == n - 1:                                # few cells: every leave-one-out subset, once
+        subsets = [np.delete(np.arange(n), i) for i in range(n)]
+    else:
+        subsets = [np.sort(rng.choice(n, m, replace=False)) for _ in range(n_rep)]
     together = np.zeros((n, n)); seen = np.zeros((n, n))
-    for i in range(n):
-        keep = np.array([j for j in range(n) if j != i])
+    for keep in subsets:
         lab = fcluster(linkage(Z[keep], method=res.get("method", "ward")), min(k, len(keep)), criterion="maxclust")
         same = (lab[:, None] == lab[None, :]).astype(float)
         together[np.ix_(keep, keep)] += same
@@ -408,7 +619,7 @@ def cluster_stability(res):
     agree = np.where(full, co, 1 - co)
     off = ~np.eye(n, dtype=bool)
     per_cell = np.array([np.nanmean(agree[i, off[i]]) for i in range(n)])
-    return dict(co=co, per_cell=per_cell, overall=float(np.nanmean(agree[off])))
+    return dict(co=co, per_cell=per_cell, overall=float(np.nanmean(agree[off])), subset=m, n_subsets=len(subsets))
 
 
 def adjusted_rand(a, b):
@@ -429,19 +640,8 @@ def silhouette(Z, labels):
     """Mean silhouette: for each cell, (b - a) / max(a, b) with a = mean distance to its own cluster and
     b = mean distance to the nearest other cluster (1 = clear clusters, 0 = no structure)."""
     from scipy.spatial.distance import pdist, squareform
-    D = squareform(pdist(Z))
-    labels = np.asarray(labels)
-    out = []
-    for i in range(len(Z)):
-        same = labels == labels[i]
-        same[i] = False
-        if not same.any():
-            out.append(0.0)                       # a cluster of one cell counts as 0
-            continue
-        a = D[i, same].mean()
-        b = min(D[i, labels == l].mean() for l in set(labels) if l != labels[i])
-        out.append((b - a) / max(a, b, 1e-12))
-    return float(np.mean(out))
+    v = _sil_from_D(squareform(pdist(np.asarray(Z, float))), labels)
+    return 0.0 if not np.isfinite(v) else v
 
 
 def cluster_figures(table, res, label_col="manual_type", thumbs=None, label_name=None):
@@ -557,24 +757,75 @@ def cluster_figures(table, res, label_col="manual_type", thumbs=None, label_name
                     (0, 1), xycoords="axes fraction", xytext=(0, 4), textcoords="offset points",
                     fontsize=8, color=S.MUTED, va="bottom", ha="left")
     figs["heatmap"] = fig
-    sil = res.get("silhouettes") or {}
-    if sil:
-        fig = Figure(figsize=(6, 3.6), layout="constrained")
+    st_ = res.get("structure")
+    if st_:
+        fig = Figure(figsize=(6.4, 3.9), layout="constrained")
         ax = fig.add_subplot(111)
-        ks = sorted(sil)
-        ax.plot(ks, [sil[k] for k in ks], "-o", color=S.MUTED, lw=1.5, ms=6, zorder=2)
+        ks = st_["ks"]
+        zs = [st_["z"][k] for k in ks]
         kb = res.get("k")
-        if kb in sil:
-            ax.scatter([kb], [sil[kb]], s=110, color=S.MORPH, zorder=3,
-                       label=f"chosen: {kb} clusters" if res.get("auto_k") else f"{kb} clusters (set by hand)")
-            ax.legend(frameon=False, loc="best")
-        ax.set_xticks(ks)
-        ax.set_xlabel("Number of clusters")
-        ax.set_ylabel("Mean silhouette (higher = clearer)")
-        ax.set_ylim(min(0, min(sil.values()) - 0.05), max(1e-3, max(sil.values())) * 1.15)
+        ax.bar(ks, zs, width=0.62, color=[S.MORPH if k == kb else "#c9cdd6" for k in ks], zorder=2)
+        ax.axhline(st_["z_crit"], color=S.INK, lw=1.0, ls="--", zorder=3)
+        ax.annotate("above the dashed line: more structure than 95% of data sets without groups",
+                    (1.0, st_["z_crit"]), xycoords=("axes fraction", "data"), xytext=(0, 3),
+                    textcoords="offset points", ha="right", va="bottom", fontsize=7.5, color=S.INK)
         ax.axhline(0, color=S.LAYER_LINE, lw=0.8)
-        ax.set_title(f"How many clusters? ({len(res['labels'])} cells)", loc="left")
+        for k, z_ in zip(ks, zs):
+            sv = st_["sil"].get(k)
+            if sv is not None and np.isfinite(sv):
+                ax.annotate(f"{sv:.2f}", (k, min(z_, 0)), xytext=(0, -3), textcoords="offset points", ha="center",
+                            va="top", fontsize=7, color=S.MUTED)
+        ax.set_xticks(ks)
+        ax.set_xlabel("Number of clusters  (small numbers: mean silhouette)")
+        ax.set_ylabel("Cluster tightness vs. no-groups data (SD)")
+        ax.margins(y=0.25)
+        verdict = ("evidence for separate groups" if st_["p"] < 0.05 else "no evidence for separate groups yet")
+        how = "chosen" if res.get("auto_k") else "set by hand"
+        ax.set_title(f"How many clusters? {kb} {how} · {verdict} (p = {st_['p']:.2f}, {len(res['labels'])} cells)",
+                     loc="left", fontsize=9.5)
         figs["silhouette"] = fig
+
+    # ---- what separates the clusters
+    prof = res.get("profile")
+    if prof is not None and len(prof) and res.get("k", 1) > 1:
+        pr = prof.sort_values("eta2", ascending=False).head(14).iloc[::-1]
+        mcols = [c for c in pr.columns if c.endswith("_mean_z")]
+        gcol = {g: c for g, c in zip(GROUP_ORDER, ["#2a78d6", "#1baa98", "#e0a400", "#d55181", "#8a5cd6", "#6b7280",
+                                                   "#2e9e44", "#b0572e", "#c2410c", "#0e7490", "#9ca3af"])}
+        fig = Figure(figsize=(9.6, max(3.6, 0.3 * len(pr) + 1.9)), layout="constrained")
+        gs = fig.add_gridspec(1, 2, width_ratios=[1.25, 1])
+        ax = fig.add_subplot(gs[0, 0])
+        ax.barh(range(len(pr)), pr["eta2"], color=[gcol.get(g, "#9ca3af") for g in pr["group"]], height=0.66)
+        ax.set_yticks(range(len(pr)), pr["feature"], fontsize=7.5)
+        ax.set_xlim(0, 1)
+        ax.set_xlabel("Share of the feature's variance between clusters")
+        from matplotlib.patches import Patch
+        used = [g for g in GROUP_ORDER if g in set(pr["group"])]
+        ax.legend(handles=[Patch(color=gcol[g], label=g) for g in used], fontsize=7, frameon=False, loc="lower right")
+        ax.set_title("What separates the clusters", loc="left")
+        ax2 = fig.add_subplot(gs[0, 1])
+        from matplotlib.colors import LinearSegmentedColormap
+        div = LinearSegmentedColormap.from_list("poster_div2", [S.INVIVO, "#f2f3f5", S.MORPH])
+        M = pr[mcols].to_numpy(float)
+        im = ax2.imshow(M, cmap=div, vmin=-2, vmax=2, aspect="auto", origin="lower", interpolation="nearest")
+        ax2.set_xticks(range(len(mcols)), [c.split("_")[1] for c in mcols])
+        ax2.set_yticks([])
+        ax2.set_xlabel("Cluster")
+        for (r_, c_), v_ in np.ndenumerate(M):
+            ax2.text(c_, r_, f"{v_:+.1f}", ha="center", va="center", fontsize=7,
+                     color="white" if abs(v_) > 1.3 else S.INK)
+        ax2.set_title("Cluster mean (z-score)", loc="left")
+        fig.colorbar(im, ax=ax2, shrink=0.6)
+        gi = res.get("group_influence") or {}
+        note = "Descriptive: the clusters were formed from these features, so no significance test is given."
+        if gi and min(gi.values()) > 0.999:
+            note += "\nThe grouping stays the same when any one property group is left out."
+        elif gi:
+            g_min = min(gi, key=gi.get)
+            note += ("\nWithout the '" + g_min + f"' features the grouping changes most (agreement {gi[g_min]:.2f}); "
+                     + ", ".join(f"{g} {v:.2f}" for g, v in gi.items() if g != g_min))
+        fig.supxlabel(note, fontsize=7.5, color=S.MUTED, x=0.01, ha="left")
+        figs["profile"] = fig
 
     # ---- stability (leave one cell out)
     stab = cluster_stability(res)
@@ -598,7 +849,9 @@ def cluster_figures(table, res, label_col="manual_type", thumbs=None, label_name
             t.set_color(cmap(res["labels"][i] - 1))
         fig.colorbar(im, ax=ax, label="how often the two cells end up together", shrink=0.6)
         ax.set_title(f"Stability: {100 * stab['overall']:.0f}% of cell pairs keep their relation", loc="left", pad=16)
-        ax.annotate("clustering repeated with each cell left out in turn · % after a name = that cell's agreement",
+        ax.annotate((f"clustering repeated on {stab.get('n_subsets', '?')} random subsets of {stab.get('subset', '?')} cells"
+                     if stab.get("subset", 0) < len(lv) - 1 else "clustering repeated with each cell left out in turn")
+                    + " · % after a name = that cell's agreement",
                     (0, 1), xycoords="axes fraction", xytext=(0, 4), textcoords="offset points", fontsize=8,
                     color=S.MUTED, va="bottom")
         figs["stability"] = fig
@@ -609,7 +862,9 @@ def cluster_figures(table, res, label_col="manual_type", thumbs=None, label_name
         ok = lab.notna().to_numpy()
         ct = pd.crosstab(pd.Series(np.asarray(res["labels"])[ok], name="cluster"), lab[ok].reset_index(drop=True))
         ari = adjusted_rand(np.asarray(res["labels"])[ok], lab[ok])
-        res["agreement"] = dict(ari=ari, n=int(ok.sum()), table=ct)
+        res["agreement"] = dict(ari=ari, n=int(ok.sum()), table=ct,
+                                p=association(np.asarray(res["labels"])[ok], lab[ok].to_numpy())["p"],
+                                predict=label_predictability(res["Zw"], lab))
         from matplotlib.colors import LinearSegmentedColormap
         seq = LinearSegmentedColormap.from_list("poster_seq2", ["#f2f3f5", S.MERGE])
         fig = Figure(figsize=(max(5, 0.9 * ct.shape[1] + 3), max(3.5, 0.6 * ct.shape[0] + 2)), layout="constrained")

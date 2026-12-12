@@ -10,7 +10,7 @@ import pandas as pd
 from .swc import Neuron, TYPE_COLORS
 from . import style as S
 S.apply_rc()
-from .surface import BrainSurface
+from .surface import BrainSurface, closest_point
 
 
 def compartment_of(t: int, dend_types, axon_types) -> str:
@@ -156,7 +156,8 @@ def make_figures(neuron: Neuron, surf: BrainSurface, nodes: pd.DataFrame, seg: p
         cd = surf.signed_depth(c); pd_ = surf.signed_depth(p)
         lines = np.stack([np.column_stack([cu, cd]), np.column_stack([pu, pd_])], axis=1)
         cols = [TYPE_COLORS.get(int(k), "#999") for k in t]
-        ax.add_collection(LineCollection(lines, colors=cols, linewidths=1.0))
+        # very dense tracings: draw the lines as an image inside the SVG (text and axes stay vector)
+        ax.add_collection(LineCollection(lines, colors=cols, linewidths=1.0, rasterized=len(lines) > 4000))
     sc = soma_center(neuron)
     ax.plot(surf.along_surface(sc)[0], surf.signed_depth(sc)[0], "o", color=S.SOMA, ms=9, mec="white", mew=1.5,
             label="soma", zorder=5)
@@ -353,7 +354,7 @@ def sholl_3d_figure(neuron: Neuron, step_um=10.0, dend_types=(3, 4), n_shells=4)
     c, p, tt = neuron.segments()
     if len(c):
         ax.add_collection3d(Line3DCollection(np.stack([c, p], 1), colors=[TYPE_COLORS.get(int(k), "#999") for k in tt],
-                                             linewidths=0.9, alpha=0.75))
+                                             linewidths=0.9, alpha=0.75, rasterized=len(c) > 4000))
     ramp = LinearSegmentedColormap.from_list("morph_seq", ["#f4c7c0", S.DEND, "#6e1f17"])
     if len(t):
         rmax = t.radius_um.max()
@@ -427,7 +428,7 @@ def make_3d_figure(neuron: Neuron, surf: BrainSurface, boundary_um=None, margin_
     for m in meshes:
         try:
             if len(m.faces):
-                pts.append(trimesh.proximity.closest_point(m, sample)[0])
+                pts.append(closest_point(m, sample)[0])
         except Exception:
             pass
     allp = np.vstack(pts)
@@ -449,7 +450,8 @@ def make_3d_figure(neuron: Neuron, surf: BrainSurface, boundary_um=None, margin_
     c, p, t = neuron.segments()
     if len(c):
         ax.add_collection3d(Line3DCollection(np.stack([c, p], axis=1),
-                                             colors=[TYPE_COLORS.get(int(k), "#999") for k in t], linewidths=1.2))
+                                             colors=[TYPE_COLORS.get(int(k), "#999") for k in t], linewidths=1.2,
+                                             rasterized=len(c) > 4000))
     sc = soma_center(neuron)
     ax.scatter(*sc, color=S.SOMA, s=70, depthshade=False, edgecolor="white", linewidth=1.2)
     span = hi - lo
@@ -541,7 +543,7 @@ def run(neuron: Neuron, surf: BrainSurface, out_dir: str, cell_name: str = "cell
         res["laminar"].to_csv(pre + "_laminar_distribution.csv", index=False)
     for k, f in figs.items():
         f.savefig(f"{pre}_{k}.png", dpi=150)
-        f.savefig(f"{pre}_{k}.svg")
+        f.savefig(f"{pre}_{k}.svg", dpi=220)
     surf.mesh.export(pre + "_brain_surface.stl")
     if boundary_um:
         surf.offset_mesh(boundary_um).export(pre + "_CR_border_surface.stl")

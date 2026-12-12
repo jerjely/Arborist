@@ -50,6 +50,7 @@ requirements:
     - matplotlib-base
     - plotly
     - openpyxl
+    - numba
     - dask
 
 tests:

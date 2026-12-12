@@ -47,7 +47,8 @@ def _dirs(p):
 def _files(p, exts):
     try:
         return sorted(os.path.join(p, f) for f in os.listdir(p)
-                      if f.lower().endswith(exts) and os.path.isfile(os.path.join(p, f)))
+                      if f.lower().endswith(exts) and not f.startswith("._")      # "._x": macOS metadata
+                      and os.path.isfile(os.path.join(p, f)))
     except OSError:
         return []
 
@@ -596,11 +597,18 @@ def collect_summaries(root):
     T["_key"] = key.str.lower()
     T = T.sort_values("_mtime").drop_duplicates("_key", keep="last").drop(columns=["_key", "_mtime"])
     # where each cell comes from (day / section / side folders): the columns other tables can be joined on
-    if "source_path" in T.columns:
-        parts = T["source_path"].fillna("").astype(str).str.replace("\\", "/", regex=False).str.split("/")
-        for col, k in (("day", -4), ("section", -3), ("side", -2)):
-            T.insert(1, col, [p_[k] if len(p_) >= -k else "" for p_ in parts]) if col not in T.columns else None
-        T = T[["cell", "day", "section", "side"] + [c for c in T.columns if c not in ("cell", "day", "section", "side")]]
+    src = T["source_path"].fillna("").astype(str) if "source_path" in T.columns else pd.Series([""] * len(T), index=T.index)
+    # older summaries have no image path: the summary file itself lies in <day>/<section>/<side>/SC_morph_results/
+    fallback = T["_summary_file"].astype(str).map(lambda q: os.path.dirname(os.path.dirname(q)) + "/x")
+    parts = src.where(src != "", fallback).str.replace("\\", "/", regex=False).str.split("/")
+    for col, k in (("day", -4), ("section", -3), ("side", -2)):
+        vals = [p_[k] if len(p_) >= -k else "" for p_ in parts]
+        if col not in T.columns:
+            T.insert(1, col, vals)
+        else:
+            cur = T[col].fillna("").astype(str)
+            T[col] = cur.where(cur != "", pd.Series(vals, index=T.index))
+    T = T[["cell", "day", "section", "side"] + [c for c in T.columns if c not in ("cell", "day", "section", "side")]]
     return T.reset_index(drop=True), sorted(T["_summary_file"])
 
 

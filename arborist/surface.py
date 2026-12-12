@@ -343,6 +343,81 @@ def loft_slices(pts, spacing=2.0, smoothing=5.0, extend_um=20.0, z_range=None, z
     return verts, np.vstack(faces).astype(int), idx
 
 
+def closest_point(mesh, xyz, pairs_per_block=1_500_000, leaf=48):
+    """Exact closest point on a triangle mesh for many points: (closest (N,3), distance (N,), triangle (N,)).
+
+    Same result as ``trimesh.proximity.closest_point`` but with bounded memory and time when the points
+    are far from the mesh (a neuron 100-300 um below the surface, where trimesh tests every triangle in
+    a box as wide as that distance). Here a few nearest triangles first give each point an upper bound;
+    the triangles are grouped into small spatial blocks, and only blocks - then only triangles - whose
+    bounding box is closer than that bound are tested exactly."""
+    from scipy.spatial import cKDTree
+    xyz = np.atleast_2d(np.asarray(xyz, float))
+    n = len(xyz)
+    tri = np.asarray(mesh.triangles, float)
+    F = len(tri)
+    if n == 0 or F == 0:
+        return np.zeros((0, 3)), np.zeros(0), np.zeros(0, int)
+    cen = tri.mean(1)
+    tmin, tmax = tri.min(1), tri.max(1)
+    best = np.full(n, np.inf); bc = np.zeros((n, 3)); bt = np.zeros(n, np.int64)
+
+    def test(pi, ti):
+        for a in range(0, len(pi), pairs_per_block):
+            p_, t_ = pi[a:a + pairs_per_block], ti[a:a + pairs_per_block]
+            cp = trimesh.triangles.closest_point(tri[t_], xyz[p_])
+            d = np.linalg.norm(cp - xyz[p_], axis=1)
+            o = np.lexsort((d, p_))                       # per point: its smallest distance first
+            first = o[np.r_[True, p_[o][1:] != p_[o][:-1]]]
+            u = d[first] < best[p_[first]]
+            q = p_[first][u]
+            best[q] = d[first][u]; bc[q] = cp[first][u]; bt[q] = t_[first][u]
+
+    # 1. upper bound from the triangles with the nearest centres
+    k = min(8, F)
+    _, idx = cKDTree(cen).query(xyz, k=k)
+    idx = idx.reshape(n, -1)
+    test(np.repeat(np.arange(n), idx.shape[1]), idx.ravel())
+
+    # 2. blocks of neighbouring triangles (median splits of the centres) and their bounding boxes
+    order = np.arange(F)
+    bounds = [(0, F)]
+    while True:
+        nxt, split = [], False
+        for a, b_ in bounds:
+            if b_ - a <= leaf:
+                nxt.append((a, b_)); continue
+            sub = order[a:b_]
+            ax = int(np.argmax(cen[sub].max(0) - cen[sub].min(0)))
+            mid = (b_ - a) // 2
+            order[a:b_] = sub[np.argpartition(cen[sub, ax], mid)]
+            nxt += [(a, a + mid), (a + mid, b_)]; split = True
+        bounds = nxt
+        if not split:
+            break
+    start = np.array([a for a, _ in bounds]); size = np.array([b_ - a for a, b_ in bounds])
+    bmin = np.array([tmin[order[a:b_]].min(0) for a, b_ in bounds])
+    bmax = np.array([tmax[order[a:b_]].max(0) for a, b_ in bounds])
+
+    # 3. per point: blocks, then triangles, whose box is closer than the bound; exact test on those
+    step = max(200, int(3_000_000 // max(len(bounds), 1)))
+    for a in range(0, n, step):
+        q = xyz[a:a + step]
+        gap = np.maximum(np.maximum(bmin[None] - q[:, None], q[:, None] - bmax[None]), 0.0)
+        pj, lj = np.nonzero(np.einsum("ijk,ijk->ij", gap, gap) < best[a:a + step, None] ** 2)
+        if not len(pj):
+            continue
+        cnt = size[lj]
+        pi = np.repeat(pj + a, cnt)
+        offs = np.arange(cnt.sum()) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+        ti = order[np.repeat(start[lj], cnt) + offs]
+        g2 = np.maximum(np.maximum(tmin[ti] - xyz[pi], xyz[pi] - tmax[ti]), 0.0)
+        keep = np.einsum("ij,ij->i", g2, g2) < best[pi] ** 2
+        if keep.any():
+            test(pi[keep], ti[keep])
+    return bc, best, bt
+
+
 class BrainSurface:
     """Surface mesh built from points marked on the brain surface.
 
@@ -810,8 +885,19 @@ class BrainSurface:
         vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-9)
         return trimesh.Trimesh(vertices=V + distance_um * vn, faces=self.mesh.faces, process=False)
 
+    def _closest(self, xyz):
+        """closest_point on the surface mesh, remembered for the last few point sets (depth and footprint
+        ask for the same points)."""
+        cache = self.__dict__.setdefault("_closest_cache", {})
+        key = (id(self.mesh), len(self.mesh.faces), xyz.shape, hash(np.ascontiguousarray(xyz).tobytes()))
+        if key not in cache:
+            if len(cache) >= 6:
+                cache.pop(next(iter(cache)))
+            cache[key] = closest_point(self.mesh, xyz)
+        return cache[key]
+
     def _mesh_depth(self, xyz):
-        closest, dist, tri = trimesh.proximity.closest_point(self.mesh, xyz)
+        closest, dist, tri = self._closest(xyz)
         s = np.sign(np.einsum("ij,ij->i", xyz - closest, self.mesh.face_normals[tri]))
         s[s == 0] = 1
         return s * dist
@@ -851,7 +937,7 @@ class BrainSurface:
                 cos = np.abs(np.einsum("ij,ij->i", v, t)) / np.maximum(nv, 1e-9)
                 out[sel] = (cos < 0.2) | (nv < 1e-6)
             return out
-        closest, dist, tri = trimesh.proximity.closest_point(self.mesh, xyz)
+        closest, dist, tri = self._closest(xyz)
         d = xyz - closest
         nd = np.linalg.norm(d, axis=1)
         cos = np.abs(np.einsum("ij,ij->i", d, self.mesh.face_normals[tri])) / np.maximum(nd, 1e-9)

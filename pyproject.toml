@@ -12,7 +12,7 @@ license = {text = "MIT"}
 authors = [{name = "Gergely Szarka", email = "szarka.gergely@pte.hu"}]
 dependencies = [
   "napari[pyside6]>=0.5", "numpy", "scipy", "pandas", "scikit-image", "trimesh",
-  "rtree", "tifffile", "czifile", "imagecodecs", "matplotlib", "plotly", "openpyxl",
+  "rtree", "tifffile", "czifile", "imagecodecs", "matplotlib", "plotly", "openpyxl", "numba",
 ]
 
 [project.gui-scripts]

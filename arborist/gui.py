@@ -26,7 +26,7 @@ from .swc import Neuron, TYPE_COLORS
 from . import database as dbm
 from .morphometry import DEFAULT_CLUSTER_FEATURES, TYPE_LABELS, cluster_cells, cluster_figures
 
-__version__ = "0.3.0"
+from . import __version__  # single source: arborist/__init__.py
 ROLE_TAG = {"cell": ("CELL", "[63x cell]"), "lowmag": ("LOW", "[20x CR]"), "ankg": ("ANKG", "[AnkG]"),
             "overview": ("10X", "[10x section]")}
 VIEWS = [("overview", "Whole section\n10x"), ("lowmag", "Low mag\n20x CR"),
@@ -2029,6 +2029,29 @@ class SCMorphWidget(QWidget):
         self.lbl_radii = _lbl("")
         gl.addWidget(self.lbl_radii)
         L.addWidget(g)
+        g = QGroupBox("Fill - reconstruction image (like SNT's Fill Out)"); gl = QVBoxLayout(g)
+        gl.addWidget(_lbl("Which voxels belong to the cell: the stack is filled outwards from the tracing, through "
+                          "the bright fill only (SNT's own algorithm). Saved next to the cell as <b>…_recon.tif</b> "
+                          "(3D) and <b>soma / dendrites / axon.tif</b> (projections, coloured grey / red / green) - "
+                          "the Database's Recon column and the cell previews use them."))
+        f = QFormLayout()
+        self.cmb_fill_src = QComboBox()
+        self.cmb_fill_src.addItems(["Compute from the stack and the tracing", "Use the fill saved in SNT (.traces)"])
+        f.addRow("Source", self.cmb_fill_src)
+        self.sp_fill_thr = _dspin(0.03, 0.001, 1.0, 0.005, 3)
+        self.sp_fill_thr.setToolTip("SNT's fill threshold (Reciprocal cost). Higher: the fill reaches further into dim "
+                                    "parts and the blurred edge; lower: only the bright core. Lowering it after a fill "
+                                    "updates the preview at once; raising it needs 'Make fill' again.")
+        f.addRow("Threshold", self.sp_fill_thr)
+        gl.addLayout(f)
+        h = QHBoxLayout()
+        h.addWidget(_btn("Make fill", lambda: self._guard(self.make_fill)), 1)
+        h.addWidget(_btn("Save fill files", lambda: self._guard(self.save_fill)), 1)
+        gl.addLayout(h)
+        self.lbl_fill = _lbl("Fill channel: the box above (automatic finds the brightest channel along the tracing).")
+        gl.addWidget(self.lbl_fill)
+        self.sp_fill_thr.valueChanged.connect(lambda *_: self._guard(self._fill_threshold_changed))
+        L.addWidget(g)
         L.addStretch()
         return w
 
@@ -2134,6 +2157,137 @@ class SCMorphWidget(QWidget):
             f"diameter {d.median():.2f} µm (thinnest 10%: {d.quantile(0.1):.2f}, thickest 10%: {d.quantile(0.9):.2f}). "
             "Includes the optical blur, so the thinnest branches read too thick. Run Analyze to update the features.")
         self._autosave()
+
+    # ---- fill (reconstruction image)
+    def _fill_channel(self, e):
+        ch = self.cmb_radii_ch.currentIndex() - 1
+        return ch if 0 <= ch < e.stack.data.shape[0] else None
+
+    def make_fill(self):
+        from . import fills as FL
+        e = self.cell_entry()
+        if e is None:
+            self.msg("Open the cell stack first.", error=True); return
+        data, voxel = e.stack.data, e.voxel
+        has_tracing = e.neuron is not None and len(e.neuron)
+        if self.cmb_fill_src.currentIndex() == 1:
+            tp = FL.find_traces(e.stack.path)
+            if not tp or not FL.traces_has_fill(tp):
+                tp, _ = QFileDialog.getOpenFileName(self, "SNT .traces file with a fill", os.path.dirname(e.stack.path),
+                                                    "SNT traces (*.traces)")
+                if not tp:
+                    return
+            neuron = e.neuron if has_tracing else None
+            fill = self._in_background(lambda step: FL.read_traces_fill(tp, neuron=neuron, voxel=voxel),
+                                       "Reading the fill saved in SNT…")
+            if tuple(fill.shape) != tuple(data.shape[1:]):
+                self.lbl_fill.setText(
+                    f"<span style='color:#f88'>The fill in {os.path.basename(tp)} was made on an image of "
+                    f"{fill.shape[2]}×{fill.shape[1]}×{fill.shape[0]} voxels, but this stack is "
+                    f"{data.shape[3]}×{data.shape[2]}×{data.shape[1]} - it belongs to another image. "
+                    "Nothing was changed.</span>")
+                return
+            fill.info["channel"] = self._fill_channel(e) if self._fill_channel(e) is not None else \
+                (FL.pick_channel(e.neuron, data, voxel) if has_tracing else 0)
+        else:
+            if not has_tracing:
+                self.msg("Load the cell's SWC first (above): the fill grows out from the tracing.", error=True); return
+            thr, ch, neuron = self.sp_fill_thr.value(), self._fill_channel(e), e.neuron
+            fill = self._in_background(
+                lambda step: FL.compute_fill(data, voxel, neuron, threshold=thr, channel=ch, progress=step),
+                "Filling the cell…")
+        e.fill = fill
+        e.fill_shown = fill
+        self._show_fill(e)
+
+    def _fill_threshold_changed(self):
+        e = self.cell_entry()
+        fill = getattr(e, "fill", None) if e is not None else None
+        if fill is None or fill.source != "computed":
+            return
+        thr = self.sp_fill_thr.value()
+        if thr <= fill.searched_to + 1e-12:
+            e.fill_shown = fill.at(thr)
+            self._show_fill(e)
+        else:
+            self.lbl_fill.setText(f"Threshold {thr:.3f} is above the one searched ({fill.searched_to:.3f}) - "
+                                  "press <b>Make fill</b> to fill further.")
+
+    def _show_fill(self, e):
+        """Preview layer: soma grey, dendrites red, axon green; planes are drawn when shown (never the whole
+        stack in memory)."""
+        import dask
+        import dask.array as da
+        from napari.utils.colormaps import DirectLabelColormap
+        from . import fills as FL
+        fill = e.fill_shown
+        Z, Y, X = fill.shape
+        order = np.argsort(fill.zyx[:, 0], kind="stable")
+        bounds = np.searchsorted(fill.zyx[order, 0], np.arange(Z + 1))
+        zyx, part = fill.zyx, fill.part
+
+        def plane(z):
+            a = np.zeros((Y, X), np.uint8)
+            sl = order[bounds[z]:bounds[z + 1]]
+            if len(sl):
+                a[zyx[sl, 1], zyx[sl, 2]] = part[sl]
+            return a
+        arr = da.stack([da.from_delayed(dask.delayed(plane, pure=True)(z), (Y, X), np.uint8) for z in range(Z)])
+        rgb = dbm.FILL_RGB                                  # same colours as the database previews
+        cmap = DirectLabelColormap(color_dict={None: "transparent", 0: "transparent",
+                                               FL.SOMA: (*rgb["soma"], 1.0), FL.DEND: (*rgb["dendrites"], 1.0),
+                                               FL.AXON: (*rgb["axon"], 1.0)})
+        old = e.layers.get("fill")
+        if old is not None and old in self.viewer.layers:
+            self.viewer.layers.remove(old)
+        e.layers["fill"] = self.viewer.add_labels(arr, scale=e.voxel, name=f"CELL {e.name} | fill", opacity=0.55,
+                                                  colormap=cmap, blending="translucent_no_depth")
+        e.layers["fill"].editable = False
+        c = fill.counts()
+        src = "SNT's fill from the .traces file" if fill.source == "traces" else \
+            f"threshold {fill.threshold:.3f}, {fill.info.get('seconds', 0):.0f} s"
+        ch = fill.info.get("channel")
+        cname = e.stack.channel_names[ch] if ch is not None and ch < len(e.stack.channel_names) else ch
+        self.lbl_fill.setText(
+            f"<b>Fill:</b> {fill.volume_um3():.0f} µm³ ({len(fill.zyx):,} voxels: soma {c['soma']:,}, dendrites "
+            f"{c['dendrites']:,}, axon {c['axon']:,}) - {src}, channel <b>{cname}</b>. Check it over the stack "
+            "(scroll the slices), then <b>Save fill files</b>." + (
+                " Leaks into the background? Lower the threshold. Dim branches missing? Raise it and press "
+                "Make fill." if fill.source == "computed" else ""))
+        self.msg(f"Fill ready: {fill.volume_um3():.0f} µm³. Not saved yet.")
+
+    def save_fill(self):
+        from . import fills as FL
+        e = self.cell_entry()
+        fill = getattr(e, "fill_shown", None) if e is not None else None
+        if fill is None:
+            self.msg("Press 'Make fill' first.", error=True); return
+        folder = os.path.dirname(e.stack.path)
+        rec = FL.recon_path(e.stack.path)
+        overwrite = True
+        if storage.exists(rec):
+            r = QMessageBox.question(
+                self, "Save fill", f"{os.path.basename(rec)} already exists (perhaps from SNT).\n\nYes: replace it.\n"
+                "No: keep it and save this one as …_arborist_recon.tif.",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.No)
+            if r == QMessageBox.Cancel:
+                return
+            overwrite = r == QMessageBox.Yes
+        data = e.stack.data
+        ch = fill.info.get("channel")
+        if ch is None:
+            ch = self._fill_channel(e) or 0
+        files = self._in_background(
+            lambda step: FL.write_outputs(fill, folder, e.stack.path, data=data, channel=ch, overwrite=overwrite,
+                                          progress=step), "Saving the fill…")
+        self.lbl_fill.setText(self.lbl_fill.text().split(" Check it over")[0] +
+                              " <b>Saved:</b> " + ", ".join(os.path.basename(f) for f in files))
+        self.msg("Fill saved: " + ", ".join(os.path.basename(f) for f in files))
+        if hasattr(self, "db"):
+            try:
+                self.db.rescan()
+            except Exception:
+                pass
 
     def _apply_saved_radii(self, e):
         """Diameters measured earlier from the image (kept next to the cell) go back onto the tracing."""
@@ -2545,10 +2699,12 @@ class SCMorphWidget(QWidget):
         self.lst_feat = QListWidget(); self.lst_feat.setMinimumHeight(260)
         L.addWidget(self.lst_feat)
         f = QFormLayout()
-        self.cb_auto_k = QCheckBox("Choose the number of clusters automatically (best silhouette)")
+        self.cb_auto_k = QCheckBox("Choose the number of clusters automatically")
         self.cb_auto_k.setChecked(True)
-        self.cb_auto_k.setToolTip("Tries 2-8 clusters and keeps the cut where cells are most clearly closer to "
-                                  "their own cluster than to the next one. The 'How many?' tab shows the scores.")
+        self.cb_auto_k.setToolTip("Tries 2-8 clusters and compares each with data sets that have the same feature "
+                                  "correlations but no groups (gap statistic). Keeps the number that stands out "
+                                  "most, and reports whether there is evidence for separate groups at all. The "
+                                  "'How many?' tab shows the scores.")
         f.addRow(self.cb_auto_k)
         self.sp_k = QSpinBox(); self.sp_k.setRange(2, 20); self.sp_k.setValue(4)
         self.sp_k.setEnabled(False)
@@ -2566,7 +2722,13 @@ class SCMorphWidget(QWidget):
         self.cb_ephys_only.setChecked(True)
         self.cb_ephys_only.setToolTip("When ephys or in vivo features are ticked. Unticked: missing values are filled "
                                       "with the median, which pulls those cells towards the middle.")
-        f.addRow(self.cb_balance); f.addRow(self.cb_ephys_only)
+        self.cb_groups = QCheckBox("Weigh each property equally (size, shape, branching, lamination …)")
+        self.cb_groups.setChecked(True)
+        self.cb_groups.setToolTip("Features that measure the same property share one unit of weight, so a property "
+                                  "described by many correlated columns (e.g. branching) does not outvote one "
+                                  "described by a single column (soma depth). Unticked: every feature counts the "
+                                  "same, as before version 1.2.")
+        f.addRow(self.cb_groups); f.addRow(self.cb_balance); f.addRow(self.cb_ephys_only)
         L.addLayout(f)
         L.addWidget(_btn("▶ Cluster cells", lambda: self._guard(self.run_clustering)))
         L.addWidget(_btn("Re-analyse all cells…", lambda: self._guard(self.reanalyse_all),
@@ -2856,8 +3018,18 @@ class SCMorphWidget(QWidget):
                 raise ValueError(f"Only {len(t)} cells have data in the ticked linked tables - untick those "
                                  "features, or untick 'Leave out cells without ephys / in vivo data'.")
         res = cluster_cells(t, feats, "auto" if self.cb_auto_k.isChecked() else self.sp_k.value(),
-                            balance_prefix=pfx if self.cb_balance.isChecked() else None)
+                            balance_prefix=pfx if self.cb_balance.isChecked() else None,
+                            weighting="groups" if self.cb_groups.isChecked() else "equal")
         t = t.copy(); t["cluster"] = res["labels"]
+        # do the clusters simply follow the experiment day (animal, staining, shrinkage)?
+        import pandas as pd
+        from .morphometry import association
+        batch = None
+        if "day" in t.columns and res["k"] > 1:
+            day = t["day"].fillna("").astype(str)
+            if (day != "").all() and 1 < day.nunique() < len(t):
+                batch = association(res["labels"], day.to_numpy())
+        res["batch"] = batch
         thumbs = self._cell_thumbnails(t)
         figs = cluster_figures(t, res, label_col=self.cmb_label.currentData() or "manual_type", thumbs=thumbs,
                                label_name=self.cmb_label.currentText())
@@ -2872,6 +3044,13 @@ class SCMorphWidget(QWidget):
             self._write_xlsx(t, out + "_table_with_ephys.csv")
         for k, fig in figs.items():
             fig.savefig(storage.out(f"{out}_{k}.png"), dpi=150); fig.savefig(storage.out(f"{out}_{k}.svg"))
+        if res.get("profile") is not None:
+            # per cluster: what separates it (eta squared, mean z) and the medians in the original units
+            prof = res["profile"].sort_values("eta2", ascending=False).copy()
+            for k in sorted(set(res["labels"])):
+                med = t[t["cluster"] == k][res["features"]].apply(pd.to_numeric, errors="coerce").median()
+                prof[f"cluster_{k}_median"] = prof["feature"].map(med)
+            prof.to_csv(storage.out(out + "_profile.csv"), index=False)
         lines = []
         lc = self.cmb_label.currentData() or "manual_type"
         lname = "manual" if lc == "manual_type" else \
@@ -2881,19 +3060,45 @@ class SCMorphWidget(QWidget):
             lab = ", ".join(f"{a}" for a in sub.get(lc, sub["cell"]).fillna("").astype(str) if a)
             lines.append(f"Cluster {k}: {len(sub)} cells" + (f" ({lname}: {lab})" if lab else ""))
         sil = res.get("silhouettes") or {}
-        head = (f"{res['k']} clusters" + (" (chosen automatically" if res.get("auto_k") else " (set by hand")
-                + (f", silhouette {sil[res['k']]:.2f})" if res["k"] in sil else ")"))
-        if sil and len(t) < 10:
-            head += f" - with only {len(t)} cells the grouping is still tentative"
+        st = res.get("structure")
+        head = f"{res['k']} clusters (" + ("chosen automatically" if res.get("auto_k") else "set by hand")
+        head += (f", silhouette {sil[res['k']]:.2f})" if res["k"] in sil else ")")
+        if st:
+            if st["p"] < 0.05:
+                head += (f"\nEvidence for separate groups: tighter than {100 * (1 - st['p']):.0f}% of data sets "
+                         f"without groups (p = {st['p']:.3f}).")
+            else:
+                head += (f"\n<b>No evidence for separate groups yet</b> (p = {st['p']:.2f}): data with the same "
+                         "feature correlations but no groups cluster about as well. Treat the clusters as a "
+                         "description of a continuum, not as cell types"
+                         + (f" - {len(t)} cells is few; clear types usually need 20 or more." if len(t) < 20 else "."))
+        nf, ed = len(res["features"]), res.get("effective_dims", 0)
+        head += (f"\n{nf} feature(s) in {len(set(res['groups']))} property group(s); they carry about {ed:.1f} "
+                 "independent directions" + (" (much redundancy)" if ed < nf / 3 else "") + ".")
+        if res.get("batch"):
+            b_ = res["batch"]
+            if b_["ari"] >= 0.4 and b_["p"] < 0.1:
+                head += (f"\n<b>Warning: the clusters follow the experiment day</b> (agreement {b_['ari']:.2f}, "
+                         f"p = {b_['p']:.3f}). This can be a batch effect (animal, age, staining, shrinkage) "
+                         "rather than cell type - compare the days before interpreting.")
+            else:
+                head += f"\nClusters do not follow the experiment day (agreement {b_['ari']:.2f})."
         if res.get("stability"):
             st_ = res["stability"]
             weak = [str(n_) for n_, v_ in zip(t["cell"], st_["per_cell"]) if v_ < 0.7]
-            head += (f"\nStability (each cell left out in turn): {100 * st_['overall']:.0f}% of cell pairs keep "
+            how = ("each cell left out in turn" if st_.get("subset", 0) >= len(t) - 1
+                   else f"{st_.get('n_subsets')} random subsets of {st_.get('subset')} cells")
+            head += (f"\nStability ({how}): {100 * st_['overall']:.0f}% of cell pairs keep "
                      "their relation" + (f"; least stable: {', '.join(weak[:4])}" if weak else ""))
         if res.get("agreement"):
             head += (f"\nAgreement with '{self.cmb_label.currentText()}': adjusted Rand "
                      f"{res['agreement']['ari']:.2f} over {res['agreement']['n']} labelled cells "
-                     "(1 = same grouping, 0 = chance)")
+                     f"(1 = same grouping, 0 = chance; p = {res['agreement'].get('p', float('nan')):.3f})")
+            pr_ = res["agreement"].get("predict")
+            if pr_:
+                head += (f"\nThe features predict these labels for {100 * pr_['accuracy']:.0f}% of {pr_['n']} cells "
+                         f"(leave-one-out, nearest class centre; always guessing the largest class: "
+                         f"{100 * pr_['chance']:.0f}%).")
         txt = head + "\n" + "\n".join(lines)
         if res.get("dropped_sparse"):
             txt += (f"\nLeft out (missing in more than a third of the cells): "
@@ -2903,9 +3108,12 @@ class SCMorphWidget(QWidget):
         if dropped:
             txt += f"\n({dropped} cells without ephys data left out)"
         self.lbl_cluster.setText(txt.replace("\n", "<br>"))
-        self.results.show_figures(figs, txt + "\n\nFeatures: " + ", ".join(res["features"]),
+        plain = txt.replace("<b>", "").replace("</b>", "")
+        self.results.show_figures(figs, plain + "\n\nFeatures: " + ", ".join(
+            f"{f} [{g}]" + (" (log)" if f in res.get("logged", []) else "") for f, g in zip(res["features"], res["groups"])),
                                   {"dendrogram": "Dendrogram", "pca": "PCA", "heatmap": "Features",
-                                   "silhouette": "How many?", "stability": "Stability",
+                                   "silhouette": "How many?", "profile": "What differs",
+                                   "stability": "Stability",
                                    "agreement": "vs labels"})
         self.results_dock.setVisible(True); self.results_dock.raise_()
         self.msg(f"Clustered {len(t)} cells on {len(res['features'])} features. Saved {out}.csv + figures.")
@@ -3475,6 +3683,9 @@ class DatabaseWidget(QWidget):
         h.addWidget(_btn("⟳ Rescan", lambda: self.main._guard(self.rescan)))
         h.addWidget(_btn("Open selected cell", self.open_selected))
         h.addWidget(_btn("Export table…", self.export))
+        h.addWidget(_btn("Make fills…", lambda: self.main._guard(self.make_fills),
+                         tip="Fill the selected cells (Ctrl/Shift-click for several) without opening them: the fill "
+                             "saved in SNT if there is one, else computed from the stack and the SWC"))
         self.btn_float = _btn("⇱ Big window", self._toggle_float, checkable=True,
                               tip="Show the database in its own resizable window")
         h.addWidget(self.btn_float)
@@ -3501,6 +3712,9 @@ class DatabaseWidget(QWidget):
         self.tbl.cellClicked.connect(self._on_click)
         self.tbl.itemChanged.connect(self._note_changed)
         self.tbl.viewport().installEventFilter(self)     # hover preview of the fill
+        self.tbl.setSelectionMode(QTableWidget.ExtendedSelection)
+        self.tbl.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tbl.customContextMenuRequested.connect(self._row_menu)
         L.addWidget(self.tbl, 1)
         L.addWidget(_lbl("<i>Double-click a row to open that cell (63x + its 20x CR stacks + SWC, or its "
                          "saved project). The Notes column is editable and saved in "
@@ -3694,6 +3908,96 @@ class DatabaseWidget(QWidget):
         self.main._guard(self.main.open_from_db, r)
         if getattr(self.main, "main_dock", None):
             self.main.main_dock.raise_()
+
+    def selected_rows(self):
+        keys = []
+        for it in self.tbl.selectedItems():
+            k = it.data(Qt.UserRole)
+            if k is not None and k not in keys:
+                keys.append(k)
+        return [r for k in keys for r in self.rows if r["key"] == k]
+
+    def _row_menu(self, pos):
+        from qtpy.QtWidgets import QMenu
+        it = self.tbl.itemAt(pos)
+        if it is None:
+            return
+        if not it.isSelected():
+            self.tbl.selectRow(it.row())
+        m = QMenu(self)
+        n = len([r for r in self.selected_rows() if r.get("cell")])
+        m.addAction("Open cell", self.open_selected)
+        m.addAction(f"Make fill{'s' if n > 1 else ''} ({n} cell{'s' if n != 1 else ''})…",
+                    lambda: self.main._guard(self.make_fills))
+        m.exec_(self.tbl.viewport().mapToGlobal(pos))
+
+    def make_fills(self, cells=None, ask=True, source="auto", threshold=None, recon="if-missing"):
+        """Fill several cells without opening them (the fill saved in SNT if any, else computed)."""
+        from qtpy.QtWidgets import QDialog, QDialogButtonBox, QRadioButton
+        from . import fills as FL
+        sel = [r for r in (cells if cells is not None else self.selected_rows()) if r.get("cell")]
+        missing = [r for r in self.rows if r.get("cell") and not (r.get("fills") or {})
+                   and (r.get("swc") or FL.has_traces(r["cell"]))]
+        threshold = self.main.sp_fill_thr.value() if threshold is None else threshold
+        if ask:
+            d = QDialog(self); d.setWindowTitle("Make fills")
+            L = QVBoxLayout(d)
+            rb_sel = QRadioButton(f"Selected cells ({len(sel)})")
+            rb_all = QRadioButton(f"All cells without fill images ({len(missing)})")
+            (rb_sel if sel else rb_all).setChecked(True)
+            rb_sel.setEnabled(bool(sel))
+            L.addWidget(rb_sel); L.addWidget(rb_all)
+            f = QFormLayout()
+            cmb = QComboBox()
+            cmb.addItems(["SNT's fill if saved in the .traces file, else compute", "Always compute",
+                          "Only cells with an SNT fill"])
+            f.addRow("Source", cmb)
+            sp = _dspin(threshold, 0.001, 1.0, 0.005, 3)
+            sp.setToolTip("SNT's fill threshold for computed fills (0.03 = SNT's usual value).")
+            f.addRow("Threshold (computed)", sp)
+            cmb_rec = QComboBox()
+            cmb_rec.addItems(["Write _recon.tif only if the cell has none", "Always write it (keeps an existing one)",
+                              "Only the soma / dendrites / axon images"])
+            f.addRow("3D stack", cmb_rec)
+            L.addLayout(f)
+            L.addWidget(_lbl("<i>Each stack is read once; big stitches take a minute or two each. Check a computed "
+                             "fill by opening the cell (tab 4 shows it over the stack).</i>"))
+            bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+            bb.accepted.connect(d.accept); bb.rejected.connect(d.reject)
+            L.addWidget(bb)
+            if d.exec_() != QDialog.Accepted:
+                return
+            todo = sel if rb_sel.isChecked() else missing
+            source = ["auto", "compute", "traces"][cmb.currentIndex()]
+            threshold = sp.value()
+            recon = ["if-missing", "always", "never"][cmb_rec.currentIndex()]
+        else:
+            todo = sel or missing
+        if not todo:
+            self.main.msg("No cell to fill.", error=True); return
+
+        def work(step):
+            out = []
+            for i, r in enumerate(todo):
+                name = r.get("cell_name") or os.path.basename(r["cell"])
+                try:
+                    files, msg = FL.fill_cell(r["cell"], r.get("swc"), source=source, threshold=threshold,
+                                              recon=recon,
+                                              progress=lambda t: step(f"{i + 1}/{len(todo)} {name}: {t}"))
+                except Exception as ex:          # one bad cell must not stop the others
+                    files, msg = [], f"failed: {ex}"
+                out.append((name, bool(files), msg))
+            return out
+        res = self.main._in_background(work, "Making fills…")
+        self.rescan(True)
+        ok = [f"{n}: {m}" for n, good, m in res if good]
+        bad = [f"{n}: {m}" for n, good, m in res if not good]
+        self.main.msg(f"Fills made for {len(ok)} of {len(res)} cell(s)." + (" Not done: " + "; ".join(bad) if bad else ""),
+                      error=bool(bad))
+        return res
+
+    def fills_from_snt(self):
+        return self.make_fills(ask=False, source="traces", cells=[])
 
     def export(self):
         if not self.rows:

@@ -10,7 +10,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ORDER = ["make_synthetic", "test_core", "test_classify", "test_ais", "test_dome", "test_thin_stack",
          "test_messy_strokes", "test_loft_artifacts", "test_storage", "test_user_sheet", "test_review", "test_features", "test_autotrace",
-         "test_gui", "test_database", "test_database_usb", "test_pen_real_mouse", "test_ephys", "test_pool"]
+         "test_gui", "test_database", "test_database_usb", "test_pen_real_mouse", "test_ephys", "test_pool", "test_fills", "test_fills_gui", "test_cluster_science", "test_closest_point"]
 
 
 def main():

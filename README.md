@@ -140,7 +140,7 @@ sets brightness/contrast (min/max, gamma, *Auto* from the current slice) per cha
 | **5 AIS** | On the ankyrin-G scan (set the ankyrin and the cell-fill channel): (1) click the AIS start (soma side) and end - the AIS path follows the ankyrin staining between clicks and its length is the AIS length; (2) click where the axon-bearing process leaves the soma; (3) choose soma or dendrite origin; (4) for a dendrite, click the branch point. Distances from the soma exit point follow the fill signal (soma exit → branch point → AIS start; add optional bend points if it takes a wrong turn); straight-line values are reported too. Marks are saved automatically into the cell's project. |
 | **4 Neuron** | Trace the cell in Fiji/SNT and *Load SWC* (or drag the .swc onto the window). It is drawn over the stack so you can check the overlay. **AIS (ankyrin G):** on the separate ankyrin scan (AnkG stack) mark the AIS from start to end, the soma centre and, for an axon-carrying dendrite, the branch point, and choose the origin; lengths and distances are measured in that scan (straight-line). Alternatives: trace the AIS in SNT as path type *Custom* (SWC type 7), or mark it on the cell stack itself (snapped onto the traced axon, origin found automatically). |
 | **6 Analyze** | Optionally give the cell a *manual type label*. Writes everything to the output folder and opens the **Results** panel: rotatable **3D view** (brain surface, CR border surface, SWC paths), **Laminar %** (dendrite/axon length per 10 % depth band, 0 % = brain surface, 100 % = CR border), side view, **Sholl profile** (intersections, branch points + tips, and dendrite length per shell), **Sholl 3D** (rotatable shells with every crossing marked), **Sholl × depth** (where crossings sit between surface and CR border), depth in µm, and a readable summary. A **Plot options** box above the tabs changes laminar bin width, % vs µm, dendrites/axon on/off, a smooth line, Sholl shell size, depth bins and sphere count; *Save these figures…* writes PNG + SVG tagged with the settings. |
-| **7 Classify** | Loads `all_cells_summary.csv` (one row per analysed cell), lets you pick the features, and clusters the cells (Ward on z-scored features): dendrogram, PCA plot, feature heatmap, `_clusters.csv`. Manual labels are shown next to the clusters. |
+| **7 Classify** | Loads `all_cells_summary.csv` (one row per analysed cell), lets you pick the features, and clusters the cells (Ward linkage on standardised features, see below): dendrogram, PCA plot, feature heatmap, `_clusters.csv`. Manual labels are shown next to the clusters. |
 
 *Save project* stores all points, settings and the loaded neuron in a `.json` file, so you can continue later.
 
@@ -206,6 +206,29 @@ may be missing. Open it in SNT, correct it, tag the axon and save it under the c
 Drafts do not count as "SWC done" in the Database and are not stored in the project.
 *Trace again with these settings* re-runs with another sensitivity / branch length without re-reading the image.
 
+### Fill / reconstruction image (tab 4)
+
+The **Fill** box makes what SNT's *Fill Out* makes: the voxels of the stack that belong to the cell.
+
+- **Compute from the stack and the tracing**: SNT's own algorithm (every traced point is a seed; the fill
+  spreads through bright voxels, a step costing its length / brightness scaled 0-255; voxels whose cheapest
+  way from the tracing costs at most the *threshold* belong to the cell - 0.03 is SNT's usual value). A fill
+  never reaches further than threshold × 255 µm from the tracing, so the stack is read in slabs around the
+  tracing, never whole. Lowering the threshold afterwards updates the preview at once.
+- **Use the fill saved in SNT (.traces)**: reads the fill you already made in SNT, exactly (same voxels and
+  volume as SNT reports).
+
+Each voxel gets the compartment of the nearest tracing (soma grey, dendrites red, axon green; voxels inside a
+soma node's radius count as soma). **Save fill files** writes `<cell>_recon.tif` (the fill as a 3D stack, image
+values inside the cell, zero elsewhere, compressed), `soma.tif` / `dendrites.tif` / `axon.tif` (projections,
+used by the Database's Recon column, the previews and the dendrogram pictures) and `<cell>_fill.json`. An
+existing `_recon.tif` (e.g. from SNT) is only replaced if you say so.
+
+In the Database tab, select one or more cells (Ctrl / Shift-click) and press **Make fills…** (or right-click →
+*Make fills*): each cell is filled without opening it - from the fill saved in SNT when its `.traces` has one,
+otherwise computed from the stack and the SWC at the chosen threshold - or choose *All cells without fill
+images*. Existing reconstructions are kept unless you ask for a new one (saved as `…_arborist_recon.tif`).
+
 ### Batch re-analysis, diameters from the image, and comparing groupings
 
 - **Re-analyse all cells…** (tab 7) runs Analyze again for every cell that has a surface and a tracing,
@@ -220,10 +243,30 @@ Drafts do not count as "SWC done" in the Database and are not stored in the proj
 - **In vivo light responses:** a second table can be linked next to the electrophysiology sheet (one row
   per cell recorded in vivo and reconstructed). Numeric columns become `invivo_…` features; a cluster or
   type column becomes a label.
-- **Stability tab:** the clustering is repeated with each cell left out in turn; the map shows how often two
+- **How the clustering works (from 1.2):**
+  1. *Scale:* lengths, areas and counts are compared on a log scale, then every feature is z-scored.
+  2. *Redundancy:* features that measure the same property (position, lamination, size, shape, branching,
+     calibre, axon, AIS, ephys, in vivo) share one unit of weight, so e.g. five branching columns do not
+     outvote soma depth (*Weigh each property equally*; untick for the old behaviour).
+  3. *Are there groups at all, and how many?* Ward clustering is compared with 500 reference data sets of the
+     same size and feature correlations but without groups (gap statistic with a covariance-matched Gaussian
+     reference). The **How many?** tab shows, for each number of clusters, how far the real cells stand above
+     the reference; the fewest clusters within one SD of the best are chosen, never more than half the number
+     of cells. If structureless data does as well (p ≥ 0.05) the summary says **no evidence for separate
+     groups yet** - then read the clusters as a description of a continuum. The test is cautious: in
+     simulations it called groups in < 1% of structureless data sets, found three clear types in 24 cells
+     29 times out of 30, but confirmed two types in a dozen cells almost never (and in 25 cells about half the time).
+  4. *Batch check:* a warning appears when the clusters follow the experiment day (animal, staining, shrinkage).
+- **What differs tab:** for each feature the share of its variance that lies between the clusters, and each
+  cluster's mean; below it, how much the grouping changes when one property group is left out. Also saved as
+  `…_clusters_profile.csv` with cluster medians in the original units. No p-values: the clusters were formed
+  from these features, so testing them would be circular.
+- **Stability tab:** the clustering is repeated on 200 random subsets of 80% of the cells (with few cells: each cell
+  left out in turn); the map shows how often two
   cells end up together, and the summary says what share of cell pairs keep their relation.
 - **vs labels tab:** clusters against the label chosen under *Label cells by* (your types, ephys types,
-  in vivo clusters), with the adjusted Rand index (1 = same grouping, 0 = chance).
+  in vivo clusters), with the adjusted Rand index (1 = same grouping, 0 = chance), its permutation p-value, and
+  how well the features predict the labels (leave-one-out, nearest class centre).
 - **PCA tab:** arrows show the features that separate the cells most; names are shortened to the part
   that differs between cells.
 

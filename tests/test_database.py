@@ -153,9 +153,9 @@ v.screenshot(os.path.join(HERE, "shots", "database.png"), canvas_only=False)
 import time as _t
 def click_preview(row):
     w.preview_cell(row)
-    for _ in range(400):
+    for _ in range(4500):                       # up to 90 s: the first projection of a stitch is slow on a busy machine
         QApplication.processEvents(); _t.sleep(0.02)
-        if getattr(w, "_pv_layer", None) is not None and row.get("cell_name", "") in w._pv_layer.name:
+        if getattr(w, "_pv_layer", None) is not None and f"PREVIEW {row.get('cell_name', '')} |" in w._pv_layer.name:
             break
     return w._pv_layer
 lay = click_preview(bl_row)
@@ -169,7 +169,7 @@ assert red > 0.05 and green > 0.05
 print("preview:", lay.name)
 no_recon = next(x for x in w.db.rows if x.get("cell") and dbm.projection_source(x)[0] == "stitch")
 lay = click_preview(no_recon)
-assert "stitch" in lay.name and [l.name for l in v.layers] == [lay.name]
+assert "stitch" in lay.name and [l.name for l in v.layers] == [lay.name], (lay.name, [l.name for l in v.layers])
 assert dbm.cached_projection(no_recon)                      # cached: next click is instant
 print("preview without recon:", lay.name)
 

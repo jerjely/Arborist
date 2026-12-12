@@ -11,3 +11,4 @@ imagecodecs
 matplotlib
 plotly
 openpyxl
+numba
